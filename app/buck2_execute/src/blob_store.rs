@@ -2105,6 +2105,7 @@ mod tests {
             )?),
             None,
             temp.path().root().to_buf(),
+            temp.path().root().to_buf(),
             false,
             vec![DigestAlgorithm::Sha1],
         ));

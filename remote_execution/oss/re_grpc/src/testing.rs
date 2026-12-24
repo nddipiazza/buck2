@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::future;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -80,6 +82,9 @@ use tonic::Code;
 use tonic::Request;
 use tonic::Response;
 use tonic::Streaming;
+use tonic::body::Body;
+use tonic::codegen::Bytes;
+use tonic::service::interceptor::ResponseBody;
 use tonic::transport::Server;
 
 use crate::digest::DigestFunction;
@@ -121,6 +126,10 @@ pub(crate) struct FakeServer {
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
     keeps_its_capabilities_to_itself: bool,
+    /// The value of the `authorization` header that requests must have, if any.
+    authorization: Arc<Mutex<Option<String>>>,
+    /// Whether to reject requests with the HTTP status 401 instead of a gRPC status.
+    rejects_with_http_401: Arc<AtomicBool>,
 }
 
 impl FakeServer {
@@ -157,6 +166,8 @@ impl FakeServer {
             functions: functions.to_vec(),
             capabilities,
             keeps_its_capabilities_to_itself: false,
+            authorization: Arc::default(),
+            rejects_with_http_401: Arc::default(),
         }
     }
 
@@ -182,6 +193,47 @@ impl FakeServer {
     pub(crate) fn keeping_its_capabilities_to_itself(mut self) -> Self {
         self.keeps_its_capabilities_to_itself = true;
         self
+    }
+
+    /// From now on, only takes requests with this `authorization` header.
+    pub(crate) fn require_authorization(&self, value: &str) {
+        *self.authorization.lock().unwrap() = Some(value.to_owned());
+    }
+
+    /// From now on, rejects requests with the HTTP status 401 and a body that is not gRPC, as a
+    /// proxy in front of a server can.
+    pub(crate) fn reject_with_http_401(&self) {
+        self.rejects_with_http_401.store(true, Ordering::Relaxed);
+    }
+
+    fn convert_rejection(
+        &self,
+        response: http::Response<ResponseBody<Body>>,
+    ) -> http::Response<Body> {
+        let is_rejection = tonic::Status::from_header_map(response.headers())
+            .is_some_and(|status| status.code() == tonic::Code::Unauthenticated);
+        if is_rejection && self.rejects_with_http_401.load(Ordering::Relaxed) {
+            let body = http_body_util::Full::new(Bytes::from_static(b"invalid token\n"));
+            let mut response = http::Response::new(Body::new(body));
+            *response.status_mut() = http::StatusCode::UNAUTHORIZED;
+            response
+        } else {
+            response.map(Body::new)
+        }
+    }
+
+    fn authorize(&self, request: Request<()>) -> Result<Request<()>, tonic::Status> {
+        let required = self.authorization.lock().unwrap();
+        let mut given = request.metadata().get_all("authorization").iter();
+        let accepted = match required.as_deref() {
+            None => true,
+            Some(value) => given.next().is_some_and(|v| v == value) && given.next().is_none(),
+        };
+        if accepted {
+            Ok(request)
+        } else {
+            Err(tonic::Status::unauthenticated("Not the right token"))
+        }
     }
 
     /// The server as one that executes and says nothing of a cache.
@@ -263,8 +315,15 @@ impl FakeServer {
     pub(crate) async fn serve(&self) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("grpc://{}", listener.local_addr().unwrap());
+        let server = self.clone();
+        let authorize = tonic::service::InterceptorLayer::new(move |r| server.authorize(r));
+        let server = self.clone();
+        let convert_rejection =
+            tower::util::MapResponseLayer::new(move |r| server.convert_rejection(r));
         tokio::spawn(
             Server::builder()
+                .layer(convert_rejection)
+                .layer(authorize)
                 .add_service(CapabilitiesServer::new(self.clone()))
                 .add_service(ContentAddressableStorageServer::new(self.clone()))
                 .add_service(ActionCacheServer::new(self.clone()))

@@ -13,6 +13,8 @@ use buck2_error::ErrorTag;
 use buck2_error::TypedContext;
 #[cfg(not(fbcode_build))]
 use buck2_error::buck2_error;
+#[cfg(not(fbcode_build))]
+use remote_execution::CredentialHelperError;
 use remote_execution::REClientError;
 use remote_execution::TCode;
 use remote_execution::TCodeReasonGroup;
@@ -115,6 +117,13 @@ pub(crate) fn with_error_handler<T>(
                     ErrorTag::ReUnsupportedDigestFunction,
                     "{unsupported}"
                 ));
+            }
+            #[cfg(not(fbcode_build))]
+            if let Some(helper) = e
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<CredentialHelperError>())
+            {
+                return Err(buck2_error!(ErrorTag::Input, "{helper}"));
             }
 
             let (code, group) = e

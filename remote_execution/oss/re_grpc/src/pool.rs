@@ -59,7 +59,7 @@ pub struct ChannelConfig {
     grpc_keepalive_while_idle: Option<bool>,
 }
 
-fn substitute_env_vars(s: &str) -> anyhow::Result<String> {
+pub(crate) fn substitute_env_vars(s: &str) -> anyhow::Result<String> {
     substitute_env_vars_impl(s, |v| std::env::var(v))
 }
 
@@ -174,15 +174,20 @@ fn prepare_uri(uri: Uri, tls: bool) -> anyhow::Result<Uri> {
     Ok(Uri::from_parts(parts)?)
 }
 
+/// The URI of the server at an address from the configuration.
+pub(crate) fn endpoint_uri(address: &str, tls: bool) -> anyhow::Result<Uri> {
+    let address = substitute_env_vars(address).context("Invalid address")?;
+    let uri = address.parse().context("Invalid address")?;
+    prepare_uri(uri, tls).context("Invalid URI")
+}
+
 /// Create a configured endpoint for the given address. The endpoint can be
 /// reused to create multiple channels without re-processing TLS config.
 fn create_endpoint(
     config: &ChannelConfig,
     address: &str,
 ) -> Result<tonic::transport::Endpoint, anyhow::Error> {
-    let address = substitute_env_vars(address).context("Invalid address")?;
-    let uri = address.parse().context("Invalid address")?;
-    let uri = prepare_uri(uri, config.tls_config.is_some()).context("Invalid URI")?;
+    let uri = endpoint_uri(address, config.tls_config.is_some())?;
 
     let mut endpoint = Channel::builder(uri);
     if let Some(tls_config) = &config.tls_config {
