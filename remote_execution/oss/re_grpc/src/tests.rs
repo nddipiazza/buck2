@@ -11,6 +11,7 @@
 //! Tests of the client against a server, over gRPC.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use buck2_re_configuration::Buck2OssReConfiguration;
@@ -83,7 +84,7 @@ async fn connect_to(
     functions: impl IntoIterator<Item = DigestFunction>,
 ) -> anyhow::Result<REClient> {
     let opts = options(engine, cas, action_cache);
-    REClientBuilder::build_and_connect(&opts, DigestFunctions::new(functions)).await
+    REClientBuilder::build_and_connect(&opts, DigestFunctions::new(functions), Path::new(".")).await
 }
 
 async fn upload(client: &REClient, blobs: &[(&[u8], &TDigest)]) -> anyhow::Result<()> {
@@ -572,7 +573,8 @@ async fn test_no_server_is_asked_for_its_capabilities_when_they_are_off() -> any
         ..options(&address, &address, &address)
     };
     let client =
-        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function])).await?;
+        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function]), Path::new("."))
+            .await?;
 
     // The cache is then not known to lack the function: it is asked, and says so itself.
     let action = digest_of(function, b"action");
@@ -591,7 +593,9 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
     let (engine_address, cache_address) = (engine.serve().await, cache.serve().await);
     let opts = options(&engine_address, &cache_address, &cache_address);
     let functions = DigestFunctions::new([function]);
-    let client = REClientBuilder::connect(&opts, functions, Duration::from_millis(100)).await?;
+    let client =
+        REClientBuilder::connect(&opts, functions, Path::new("."), Duration::from_millis(100))
+            .await?;
 
     // The cache is then not known to lack the function: it is asked, and says so itself.
     let action = digest_of(function, b"action");
@@ -607,7 +611,6 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
 /// The tests of credential helpers, which are shell scripts here.
 #[cfg(unix)]
 mod credential_helpers {
-    use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
 
@@ -631,7 +634,8 @@ mod credential_helpers {
         path
     }
 
-    /// A helper that gives what is in the file `token`, and adds its input to `requests`.
+    /// A helper that gives what is in the file `token`, and adds its input to `requests`, both in
+    /// the project root.
     struct Helper {
         dir: tempfile::TempDir,
     }
@@ -639,14 +643,11 @@ mod credential_helpers {
     impl Helper {
         fn new(token: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().display();
             script(
                 dir.path(),
-                &format!(
-                    r#"[ "$1" = get ] || exit 1
-echo "$(cat)" >> "{path}/requests"
-printf '{{"headers": {{"Authorization": ["%s"]}}}}' "$(cat "{path}/token")""#
-                ),
+                r#"[ "$1" = get ] || exit 1
+echo "$(cat)" >> requests
+printf '{"headers": {"Authorization": ["%s"]}}' "$(cat token)""#,
             );
             let helper = Self { dir };
             helper.set_token(token);
@@ -667,9 +668,12 @@ printf '{{"headers": {{"Authorization": ["%s"]}}}}' "$(cat "{path}/token")""#
         }
     }
 
+    /// `helper` is in the project root.
     async fn connect_with(address: &str, helper: &Path) -> anyhow::Result<REClient> {
+        let project_root = helper.parent().unwrap();
+        let name = helper.file_name().unwrap().display();
         let opts = Buck2OssReConfiguration {
-            credential_helper: vec![helper.display().to_string()],
+            credential_helper: vec![format!("%workspace%/{name}")],
             credential_helper_timeout_secs: Some(5),
             http_headers: vec![HttpHeader {
                 key: "authorization".to_owned(),
@@ -677,8 +681,8 @@ printf '{{"headers": {{"Authorization": ["%s"]}}}}' "$(cat "{path}/token")""#
             }],
             ..options(address, address, address)
         };
-        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([DigestFunction::Sha256]))
-            .await
+        let functions = DigestFunctions::new([DigestFunction::Sha256]);
+        REClientBuilder::build_and_connect(&opts, functions, project_root).await
     }
 
     async fn is_missing(client: &REClient, data: &[u8]) -> anyhow::Result<bool> {

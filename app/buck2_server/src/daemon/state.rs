@@ -3019,6 +3019,7 @@ impl DaemonState {
                 )?),
                 Some(invocation_paths.re_logs_dir()?),
                 invocation_paths.daemon_working_dir()?,
+                invocation_paths.project_root().root().to_buf(),
                 init_ctx.daemon_startup_config.startup_options.paranoid,
                 digest_algorithms(&init_ctx.daemon_startup_config)?,
             ));

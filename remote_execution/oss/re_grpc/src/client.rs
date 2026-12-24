@@ -14,6 +14,7 @@ use std::env::VarError;
 use std::io;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -241,12 +242,19 @@ pub struct REClientBuilder;
 
 impl REClientBuilder {
     /// `digest_functions` are the functions that the digests the client is given were
-    /// computed with.
+    /// computed with. Credential helpers run in `project_root`.
     pub async fn build_and_connect(
         opts: &Buck2OssReConfiguration,
         digest_functions: DigestFunctions,
+        project_root: &Path,
     ) -> anyhow::Result<REClient> {
-        Self::connect(opts, digest_functions, CACHE_CAPABILITIES_TIMEOUT).await
+        Self::connect(
+            opts,
+            digest_functions,
+            project_root,
+            CACHE_CAPABILITIES_TIMEOUT,
+        )
+        .await
     }
 
     /// As [`Self::build_and_connect`]. A cache that is not the engine has
@@ -254,6 +262,7 @@ impl REClientBuilder {
     pub(crate) async fn connect(
         opts: &Buck2OssReConfiguration,
         digest_functions: DigestFunctions,
+        project_root: &Path,
         cache_capabilities_timeout: Duration,
     ) -> anyhow::Result<REClient> {
         // Create channel config once (reads TLS files)
@@ -262,7 +271,7 @@ impl REClientBuilder {
             .context("Failed to create channel config")?;
 
         let engine_address = opts.engine_address.as_ref().context("No engine address")?;
-        let auth = Authentication::new(opts)?;
+        let auth = Authentication::new(opts, project_root)?;
         let names = BlobNames::new(opts.instance_name.clone(), digest_functions);
 
         let (capabilities, servers) = if opts.capabilities.unwrap_or(true) {
@@ -536,10 +545,10 @@ struct Authentication {
 }
 
 impl Authentication {
-    fn new(opts: &Buck2OssReConfiguration) -> anyhow::Result<Self> {
+    fn new(opts: &Buck2OssReConfiguration, project_root: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             interceptor: InjectHeadersInterceptor::new(&opts.http_headers)?,
-            helpers: CredentialHelpers::new(opts)?,
+            helpers: CredentialHelpers::new(opts, project_root)?,
         })
     }
 

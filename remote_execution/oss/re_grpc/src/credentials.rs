@@ -63,23 +63,22 @@ struct HelperPaths {
 }
 
 impl HelperPaths {
-    /// `workspace` is what `%workspace%` stands for.
-    fn new(helpers: &[String], workspace: &Path) -> anyhow::Result<Self> {
+    fn new(helpers: &[String], project_root: &Path) -> anyhow::Result<Self> {
         let mut paths = Self::default();
         for helper in helpers {
             paths
-                .add(helper, workspace)
+                .add(helper, project_root)
                 .with_context(|| format!("Invalid `credential_helper`: `{helper}`"))?;
         }
         Ok(paths)
     }
 
-    fn add(&mut self, helper: &str, workspace: &Path) -> anyhow::Result<()> {
+    fn add(&mut self, helper: &str, project_root: &Path) -> anyhow::Result<()> {
         let (scope, path) = match helper.split_once('=') {
             Some((scope, path)) => (Some(scope.trim()), path.trim()),
             None => (None, helper.trim()),
         };
-        let path = resolve_path(path, workspace)?;
+        let path = resolve_path(path, project_root)?;
         let Some(scope) = scope else {
             self.default = Some(path);
             return Ok(());
@@ -118,10 +117,10 @@ impl HelperPaths {
     }
 }
 
-fn resolve_path(path: &str, workspace: &Path) -> anyhow::Result<PathBuf> {
+fn resolve_path(path: &str, project_root: &Path) -> anyhow::Result<PathBuf> {
     let path = substitute_env_vars(path)?;
     if let Some(relative) = path.strip_prefix("%workspace%") {
-        return Ok(workspace.join(relative.trim_start_matches(['/', '\\'])));
+        return Ok(project_root.join(relative.trim_start_matches(['/', '\\'])));
     }
     let path = PathBuf::from(path);
     if path.as_os_str().is_empty() {
@@ -199,6 +198,7 @@ impl Credentials {
 /// Runs `helper` for the credentials of requests to `uri`.
 async fn run_helper(
     helper: &Path,
+    project_root: &Path,
     uri: &str,
     timeout: Duration,
     cache_duration: Duration,
@@ -206,6 +206,7 @@ async fn run_helper(
     let run = async {
         let mut child = tokio::process::Command::new(helper)
             .arg("get")
+            .current_dir(project_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -260,6 +261,7 @@ type Lookup = Shared<BoxFuture<'static, Result<Arc<Credentials>, Arc<HelperError
 /// The configured credential helpers and the credentials that they gave.
 pub(crate) struct CredentialHelpers {
     paths: HelperPaths,
+    project_root: PathBuf,
     timeout: Duration,
     cache_duration: Duration,
     /// By the URI that they are for.
@@ -268,15 +270,17 @@ pub(crate) struct CredentialHelpers {
 
 impl CredentialHelpers {
     /// `None` if there are no helpers in the configuration.
-    pub(crate) fn new(opts: &Buck2OssReConfiguration) -> anyhow::Result<Option<Arc<Self>>> {
+    pub(crate) fn new(
+        opts: &Buck2OssReConfiguration,
+        project_root: &Path,
+    ) -> anyhow::Result<Option<Arc<Self>>> {
         if opts.credential_helper.is_empty() {
             return Ok(None);
         }
-        // The daemon runs in the project root.
-        let workspace = std::env::current_dir().context("Error getting the project root")?;
         let seconds = |secs: Option<u64>, default| secs.map_or(default, Duration::from_secs);
         Ok(Some(Arc::new(Self {
-            paths: HelperPaths::new(&opts.credential_helper, &workspace)?,
+            paths: HelperPaths::new(&opts.credential_helper, project_root)?,
+            project_root: project_root.to_owned(),
             timeout: seconds(opts.credential_helper_timeout_secs, DEFAULT_TIMEOUT),
             cache_duration: seconds(
                 opts.credential_helper_cache_duration_secs,
@@ -313,7 +317,8 @@ impl CredentialHelpers {
         // A task, so that it goes on when the request that started it is cancelled.
         let task = tokio::spawn({
             let (helper, uri) = (helper.clone(), uri.clone());
-            async move { run_helper(&helper, &uri, timeout, cache_duration).await }
+            let project_root = self.project_root.clone();
+            async move { run_helper(&helper, &project_root, &uri, timeout, cache_duration).await }
         });
         async move {
             let result = task.await.map_err(anyhow::Error::from).flatten();

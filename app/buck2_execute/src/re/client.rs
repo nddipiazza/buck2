@@ -1270,6 +1270,7 @@ impl RemoteExecutionClientImpl {
                         REClientBuilder::build_and_connect(
                             &static_metadata.0,
                             DigestFunctions::new(digest_functions),
+                            re_config.project_root.as_path(),
                         )
                         .await,
                     )?
@@ -2449,6 +2450,7 @@ mod tests {
                 })),
                 logs_dir_path: None,
                 materialization_path_hint: temp.path().root().to_buf(),
+                project_root: temp.path().root().to_buf(),
                 is_paranoid_mode: false,
                 digest_algorithms: vec![DigestAlgorithm::Sha1],
             };
