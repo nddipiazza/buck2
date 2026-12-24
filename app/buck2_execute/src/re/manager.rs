@@ -104,6 +104,9 @@ pub struct RemoteExecutionConfig {
     /// buck-out for an unshared daemon. A shared daemon's is in the checkout that started it,
     /// and stands in for the buck-outs of all of its tenants.
     pub materialization_path_hint: AbsNormPathBuf,
+    /// Where credential helpers run. A shared daemon has the checkout that started it stand in
+    /// for those of all of its tenants.
+    pub project_root: AbsNormPathBuf,
     /// Whether Buck is running in paranoid mode.
     pub is_paranoid_mode: bool,
     /// The algorithms that the digests which the client is given were computed with. They do
@@ -213,6 +216,7 @@ impl ReConnectionManager {
         static_metadata: Arc<RemoteExecutionStaticMetadata>,
         logs_dir_path: Option<AbsNormPathBuf>,
         materialization_path_hint: AbsNormPathBuf,
+        project_root: AbsNormPathBuf,
         is_paranoid_mode: bool,
         digest_algorithms: Vec<DigestAlgorithm>,
     ) -> Self {
@@ -225,6 +229,7 @@ impl ReConnectionManager {
                 static_metadata,
                 logs_dir_path,
                 materialization_path_hint,
+                project_root,
                 is_paranoid_mode,
                 digest_algorithms,
             },

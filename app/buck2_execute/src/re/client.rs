@@ -1270,6 +1270,7 @@ impl RemoteExecutionClientImpl {
                         REClientBuilder::build_and_connect(
                             &static_metadata.0,
                             DigestFunctions::new(digest_functions),
+                            re_config.project_root.as_path(),
                         )
                         .await,
                     )?
@@ -2382,6 +2383,15 @@ fn chunks<T>(v: Vec<T>, chunk_size: usize) -> impl ExactSizeIterator<Item = Vec<
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(fbcode_build))]
+    use buck2_common::fbinit::get_or_init_fbcode_globals;
+    #[cfg(not(fbcode_build))]
+    use buck2_core::fs::project::ProjectRootTemp;
+    #[cfg(not(fbcode_build))]
+    use buck2_re_configuration::Buck2OssReConfiguration;
+    #[cfg(not(fbcode_build))]
+    use buck2_re_configuration::RemoteExecutionStaticMetadata;
+
     use super::*;
 
     #[tokio::test]
@@ -2421,13 +2431,28 @@ mod tests {
     }
 
     #[cfg(not(fbcode_build))]
+    async fn connect(
+        project: &ProjectRootTemp,
+        config: Buck2OssReConfiguration,
+    ) -> buck2_error::Result<RemoteExecutionClient> {
+        let root = project.path().root();
+        RemoteExecutionClient::new(&RemoteExecutionConfig {
+            fb: get_or_init_fbcode_globals(),
+            skip_remote_cache: false,
+            connection_retries: 10,
+            static_metadata: Arc::new(RemoteExecutionStaticMetadata(config)),
+            logs_dir_path: None,
+            materialization_path_hint: root.to_buf(),
+            project_root: root.to_buf(),
+            is_paranoid_mode: false,
+            digest_algorithms: vec![DigestAlgorithm::Sha1],
+        })
+        .await
+    }
+
+    #[cfg(not(fbcode_build))]
     #[tokio::test]
     async fn test_a_missing_address_is_not_an_re_error() -> buck2_error::Result<()> {
-        use buck2_common::fbinit::get_or_init_fbcode_globals;
-        use buck2_core::fs::project::ProjectRootTemp;
-        use buck2_re_configuration::Buck2OssReConfiguration;
-        use buck2_re_configuration::RemoteExecutionStaticMetadata;
-
         let temp = ProjectRootTemp::new()?;
         let address = || Some("grpc://127.0.0.1:1".to_owned());
         for (engine_address, cas_address, missing) in [
@@ -2438,21 +2463,12 @@ mod tests {
             ),
             (address(), address(), "has no `action_cache_address`"),
         ] {
-            let config = RemoteExecutionConfig {
-                fb: get_or_init_fbcode_globals(),
-                skip_remote_cache: false,
-                connection_retries: 10,
-                static_metadata: Arc::new(RemoteExecutionStaticMetadata(Buck2OssReConfiguration {
-                    engine_address,
-                    cas_address,
-                    ..Default::default()
-                })),
-                logs_dir_path: None,
-                materialization_path_hint: temp.path().root().to_buf(),
-                is_paranoid_mode: false,
-                digest_algorithms: vec![DigestAlgorithm::Sha1],
+            let config = Buck2OssReConfiguration {
+                engine_address,
+                cas_address,
+                ..Default::default()
             };
-            let error = RemoteExecutionClient::new(&config)
+            let error = connect(&temp, config)
                 .await
                 .err()
                 .expect("there is nothing to connect to");
@@ -2461,6 +2477,38 @@ mod tests {
                 "{error:#}"
             );
             assert!(format!("{error:#}").contains(missing), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[tokio::test]
+    async fn test_a_credential_helper_failure_is_not_an_re_error() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let address = || Some("grpc://127.0.0.1:1".to_owned());
+        for (helper, message) in [
+            (
+                "tools/helper",
+                "Invalid `credential_helper`: `tools/helper`",
+            ),
+            ("%workspace%/missing", "Could not start it"),
+        ] {
+            let config = Buck2OssReConfiguration {
+                engine_address: address(),
+                cas_address: address(),
+                action_cache_address: address(),
+                credential_helper: vec![helper.to_owned()],
+                ..Default::default()
+            };
+            let error = connect(&temp, config)
+                .await
+                .err()
+                .expect("there are no credentials");
+            assert!(
+                error.find_typed_context::<RemoteExecutionError>().is_none(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains(message), "{error:#}");
         }
         Ok(())
     }

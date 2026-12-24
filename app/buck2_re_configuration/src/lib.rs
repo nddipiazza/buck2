@@ -496,6 +496,16 @@ pub struct Buck2OssReConfiguration {
     /// This can contain environment variables using shell interpolation syntax (i.e. $VAR). They
     /// will be substituted before using the value.
     pub http_headers: Vec<HttpHeader>,
+    /// Programs that give the credentials for requests to RE. This is a comma-separated list of
+    /// `path` or `scope=path`, where the scope is a domain name with an optional leading `*.`.
+    ///
+    /// Paths can contain environment variables using shell interpolation syntax (i.e. $VAR). They
+    /// will be substituted before using the value.
+    pub credential_helper: Vec<String>,
+    /// How long a credential helper has to give credentials.
+    pub credential_helper_timeout_secs: Option<u64>,
+    /// How long to use credentials that a credential helper gives without an expiration.
+    pub credential_helper_cache_duration_secs: Option<u64>,
     /// Whether to query capabilities from the RBE backend.
     pub capabilities: Option<bool>,
     /// The instance name to use in requests.
@@ -605,6 +615,28 @@ impl Buck2OssReConfiguration {
                     property: "http_headers",
                 })?
                 .unwrap_or_default(), // Empty list is as good None.
+            credential_helper: legacy_config
+                .get(BuckconfigKeyRef {
+                    section: BUCK2_RE_CLIENT_CFG_SECTION,
+                    property: "credential_helper",
+                })
+                .map(|helpers| {
+                    helpers
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|helper| !helper.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            credential_helper_timeout_secs: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "credential_helper_timeout_secs",
+            })?,
+            credential_helper_cache_duration_secs: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "credential_helper_cache_duration_secs",
+            })?,
             capabilities: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
                 property: "capabilities",
@@ -718,6 +750,21 @@ mod tests {
             open_source("[buck2_re_client]\ntls = true")?.len(),
             3,
             "other keys are not addresses"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_credential_helpers() -> buck2_error::Result<()> {
+        let helpers = |config: &str| {
+            let config = parse(&[("config", config)], "config")?;
+            buck2_error::Ok(Buck2OssReConfiguration::from_legacy_config(&config)?.credential_helper)
+        };
+        assert!(helpers("")?.is_empty());
+        assert!(helpers("[buck2_re_client]\ncredential_helper =")?.is_empty());
+        assert_eq!(
+            helpers("[buck2_re_client]\ncredential_helper = helper, *.example.com=/bin/other")?,
+            ["helper", "*.example.com=/bin/other"]
         );
         Ok(())
     }

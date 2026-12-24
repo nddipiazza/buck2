@@ -11,6 +11,7 @@
 //! Tests of the client against a server, over gRPC.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
 use buck2_re_configuration::Buck2OssReConfiguration;
@@ -45,7 +46,7 @@ use crate::testing::FakeServer;
 use crate::testing::digest_of;
 
 /// Blobs smaller than this go in a batch, and others in a stream.
-const BATCH: usize = 1024;
+pub(crate) const BATCH: usize = 1024;
 
 const SHA1: i32 = digest_function::Value::Sha1 as i32;
 const SHA256: i32 = digest_function::Value::Sha256 as i32;
@@ -62,7 +63,7 @@ async fn connect(
 
 /// The configuration of a client of the engine, the CAS and the action cache at these
 /// addresses.
-fn options(engine: &str, cas: &str, action_cache: &str) -> Buck2OssReConfiguration {
+pub(crate) fn options(engine: &str, cas: &str, action_cache: &str) -> Buck2OssReConfiguration {
     Buck2OssReConfiguration {
         cas_address: Some(cas.to_owned()),
         engine_address: Some(engine.to_owned()),
@@ -83,10 +84,10 @@ async fn connect_to(
     functions: impl IntoIterator<Item = DigestFunction>,
 ) -> anyhow::Result<REClient> {
     let opts = options(engine, cas, action_cache);
-    REClientBuilder::build_and_connect(&opts, DigestFunctions::new(functions)).await
+    REClientBuilder::build_and_connect(&opts, DigestFunctions::new(functions), Path::new(".")).await
 }
 
-async fn upload(client: &REClient, blobs: &[(&[u8], &TDigest)]) -> anyhow::Result<()> {
+pub(crate) async fn upload(client: &REClient, blobs: &[(&[u8], &TDigest)]) -> anyhow::Result<()> {
     let blobs = blobs
         .iter()
         .map(|(blob, digest)| InlinedBlobWithDigest {
@@ -106,7 +107,10 @@ async fn upload(client: &REClient, blobs: &[(&[u8], &TDigest)]) -> anyhow::Resul
 }
 
 /// The blobs of `digests`, as the server has them, in that order.
-async fn download(client: &REClient, digests: &[&TDigest]) -> anyhow::Result<Vec<Vec<u8>>> {
+pub(crate) async fn download(
+    client: &REClient,
+    digests: &[&TDigest],
+) -> anyhow::Result<Vec<Vec<u8>>> {
     let request = DownloadRequest {
         inlined_digests: Some(digests.iter().map(|digest| (*digest).clone()).collect()),
         ..Default::default()
@@ -119,7 +123,10 @@ async fn download(client: &REClient, digests: &[&TDigest]) -> anyhow::Result<Vec
 }
 
 /// Those of `digests` that the server says it does not have.
-async fn missing(client: &REClient, digests: &[&TDigest]) -> anyhow::Result<HashSet<TDigest>> {
+pub(crate) async fn missing(
+    client: &REClient,
+    digests: &[&TDigest],
+) -> anyhow::Result<HashSet<TDigest>> {
     let request = GetDigestsTtlRequest {
         digests: digests.iter().map(|digest| (*digest).clone()).collect(),
         ..Default::default()
@@ -572,7 +579,8 @@ async fn test_no_server_is_asked_for_its_capabilities_when_they_are_off() -> any
         ..options(&address, &address, &address)
     };
     let client =
-        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function])).await?;
+        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function]), Path::new("."))
+            .await?;
 
     // The cache is then not known to lack the function: it is asked, and says so itself.
     let action = digest_of(function, b"action");
@@ -591,7 +599,9 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
     let (engine_address, cache_address) = (engine.serve().await, cache.serve().await);
     let opts = options(&engine_address, &cache_address, &cache_address);
     let functions = DigestFunctions::new([function]);
-    let client = REClientBuilder::connect(&opts, functions, Duration::from_millis(100)).await?;
+    let client =
+        REClientBuilder::connect(&opts, functions, Path::new("."), Duration::from_millis(100))
+            .await?;
 
     // The cache is then not known to lack the function: it is asked, and says so itself.
     let action = digest_of(function, b"action");

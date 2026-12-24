@@ -36,8 +36,62 @@ Keys supported include:
   comma-separated list of `Header: Value` pairs. Minimal validation of those
   headers is done here. This can contain environment variables using shell
   interpolation syntax ($VAR). They will be substituted before reading the file.
+- `credential_helper` - programs that provide credentials for requests to RE.
+  See [Credential helpers](#credential-helpers).
 - `instance_name` - an instance name to pass on execution, action cache, and CAS
   requests.
+
+### Credential helpers
+
+Headers in `http_headers` are fixed when the Buck2 daemon starts. If your RE
+service uses tokens that expire, configure a credential helper instead. Buck2
+runs it to get a token, and again when it needs a new one, including in the
+middle of a build. Buck2 uses the same
+[protocol](https://github.com/EngFlow/credential-helper-spec) as Bazel's
+`--credential_helper`, so a helper written for Bazel works with Buck2.
+
+```ini
+[buck2_re_client]
+credential_helper = *.example.com=%workspace%/tools/credential-helper
+```
+
+- `credential_helper` - a comma-separated list of `path` or `scope=path`.
+  - The path is absolute, starts with `%workspace%` (the project root), or is a
+    name to look up in `PATH`. It can contain environment variables using shell
+    interpolation syntax ($VAR).
+  - The scope is a domain name. With a leading `*.`, it includes the domain and
+    all its subdomains. The helper with the most specific scope is used, and one
+    without a scope is used for hosts that no other scope covers.
+- `credential_helper_timeout_secs` - how long the helper has to answer. The
+  default is 10.
+- `credential_helper_cache_duration_secs` - how long to use credentials for if
+  the helper does not say when they expire. The default is 1800 (30 minutes).
+  Set this to less than the lifetime of your tokens.
+
+Buck2 runs the helper with the argument `get` and writes a request to its stdin:
+
+```json
+{ "uri": "https://re.example.com/build.bazel.remote.execution.v2.Execution" }
+```
+
+The helper prints the headers to send and, optionally, when they expire:
+
+```json
+{
+  "headers": { "Authorization": ["Bearer <token>"] },
+  "expires": "2030-01-01T00:00:00Z"
+}
+```
+
+These headers replace those of the same name in `http_headers`. If the server
+rejects the credentials, with the gRPC status `UNAUTHENTICATED` or the HTTP
+status 401, Buck2 runs the helper again and retries. If it rejects new
+credentials twice in a row, the request fails. If the helper exits with an
+error, requests to RE fail with what it wrote to stderr.
+
+The helper runs in the project root with the environment of the Buck2 daemon,
+which is that of the command that started the daemon. After changing an
+environment variable that the helper reads, run `buck2 kill`.
 
 Buck2 uses `SHA256` for all its hashing by default. If your RE engine requires
 something else, this can be configured in `.buckconfig` as follows:

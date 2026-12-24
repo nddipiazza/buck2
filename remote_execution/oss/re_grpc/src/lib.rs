@@ -9,6 +9,9 @@
  */
 
 mod client;
+mod credential_helper;
+#[cfg(all(test, unix))]
+mod credential_helper_tests;
 mod digest;
 mod error;
 mod grpc;
@@ -29,6 +32,7 @@ use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 
 pub use client::*;
+pub use credential_helper::CredentialHelperError;
 pub use error::*;
 pub use grpc::*;
 pub use metadata::*;
