@@ -90,6 +90,10 @@ use tonic::metadata::MetadataKey;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 
+use crate::credentials::CredentialHelpers;
+use crate::credentials::ExpiredCredentials;
+use crate::credentials::ServerCredentials;
+use crate::credentials::WithCredentials;
 use crate::digest::ServerFunctions;
 use crate::error::*;
 use crate::metadata::*;
@@ -258,7 +262,7 @@ impl REClientBuilder {
             .context("Failed to create channel config")?;
 
         let engine_address = opts.engine_address.as_ref().context("No engine address")?;
-        let interceptor = InjectHeadersInterceptor::new(&opts.http_headers)?;
+        let auth = Authentication::new(opts)?;
         let names = BlobNames::new(opts.instance_name.clone(), digest_functions);
 
         let (capabilities, servers) = if opts.capabilities.unwrap_or(true) {
@@ -266,7 +270,7 @@ impl REClientBuilder {
             // on-demand through the connection pool.
             let server = ServerOfCapabilities {
                 channel_config: &channel_config,
-                interceptor: &interceptor,
+                auth: &auth,
                 names: &names,
                 max_decoding_message_size: opts.max_decoding_message_size,
             };
@@ -354,7 +358,9 @@ impl REClientBuilder {
             bystream_compressor,
             pool,
             max_decoding_msg_size,
-            interceptor,
+            auth.for_server(&cas_address)?,
+            auth.for_server(engine_address)?,
+            auth.for_server(&action_cache_address)?,
             cas_address,
             engine_address.clone(),
             action_cache_address,
@@ -405,7 +411,7 @@ impl REClientBuilder {
 /// What it takes to ask a server for its capabilities.
 struct ServerOfCapabilities<'a> {
     channel_config: &'a ChannelConfig,
-    interceptor: &'a InjectHeadersInterceptor,
+    auth: &'a Authentication,
     names: &'a BlobNames,
     max_decoding_message_size: Option<usize>,
 }
@@ -415,7 +421,7 @@ impl ServerOfCapabilities<'_> {
     async fn get_capabilities(&self, address: &str) -> anyhow::Result<ServerCapabilities> {
         let channel = create_channel(self.channel_config, address)
             .context("Error creating Capabilities channel")?;
-        let mut client = CapabilitiesClient::with_interceptor(channel, self.interceptor.dupe());
+        let mut client = CapabilitiesClient::new(self.auth.for_server(address)?.wrap(channel));
         if let Some(max_decoding_message_size) = self.max_decoding_message_size {
             client = client.max_decoding_message_size(max_decoding_message_size);
         }
@@ -520,7 +526,44 @@ impl Interceptor for InjectHeadersInterceptor {
     }
 }
 
-type GrpcService = InterceptedService<PooledChannel, InjectHeadersInterceptor>;
+type Authenticated<S> = InterceptedService<WithCredentials<S>, InjectHeadersInterceptor>;
+type GrpcService = Authenticated<PooledChannel>;
+
+/// How requests are authenticated.
+struct Authentication {
+    interceptor: InjectHeadersInterceptor,
+    helpers: Option<Arc<CredentialHelpers>>,
+}
+
+impl Authentication {
+    fn new(opts: &Buck2OssReConfiguration) -> anyhow::Result<Self> {
+        Ok(Self {
+            interceptor: InjectHeadersInterceptor::new(&opts.http_headers)?,
+            helpers: CredentialHelpers::new(opts)?,
+        })
+    }
+
+    fn for_server(&self, address: &str) -> anyhow::Result<ServerAuthentication> {
+        Ok(ServerAuthentication {
+            interceptor: self.interceptor.dupe(),
+            credentials: ServerCredentials::new(self.helpers.as_ref(), address)?,
+        })
+    }
+}
+
+/// How requests to one server are authenticated. Headers from a credential helper replace the
+/// configured ones of the same name.
+#[derive(Clone, Dupe)]
+struct ServerAuthentication {
+    interceptor: InjectHeadersInterceptor,
+    credentials: ServerCredentials,
+}
+
+impl ServerAuthentication {
+    fn wrap<S>(&self, channel: S) -> Authenticated<S> {
+        InterceptedService::new(self.credentials.wrap(channel), self.interceptor.dupe())
+    }
+}
 
 #[derive(Debug, Copy, Clone)]
 enum DigestRemoteState {
@@ -564,7 +607,9 @@ pub struct REClient {
     find_missing_cache: Mutex<FindMissingCache>,
     bystream_compressor: Option<Compressor>,
     max_decoding_msg_size: usize,
-    interceptor: InjectHeadersInterceptor,
+    cas_auth: ServerAuthentication,
+    engine_auth: ServerAuthentication,
+    action_cache_auth: ServerAuthentication,
     cas_address: String,
     engine_address: String,
     action_cache_address: String,
@@ -662,6 +707,7 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 ///     `Code::Unknown`. Body errors on an established connection (for
 ///     example a TCP reset during a `BatchReadBlobs` response) take this
 ///     path and need the explicit downcast.
+///   - `ExpiredCredentials`, which another attempt replaces
 ///
 /// `tonic::transport::Error` is not matched directly — its transient subset
 /// surfaces as an `io::Error` somewhere in the chain, which we catch above.
@@ -669,6 +715,9 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 /// an `io::Error` source, so they correctly do not retry.
 fn is_retryable(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
+        if cause.is::<ExpiredCredentials>() {
+            return true;
+        }
         if let Some(status) = cause.downcast_ref::<tonic::Status>() {
             match status.code() {
                 tonic::Code::Unavailable
@@ -779,13 +828,10 @@ const MAX_EXECUTION_RETRIES: u32 = 5;
 async fn execution_client_for(
     pool: &ChannelPool,
     engine_address: &str,
-    interceptor: &InjectHeadersInterceptor,
+    auth: &ServerAuthentication,
 ) -> anyhow::Result<ExecutionClient<GrpcService>> {
     let channel = pool.get(engine_address).await?;
-    Ok(ExecutionClient::new(InterceptedService::new(
-        channel,
-        interceptor.dupe(),
-    )))
+    Ok(ExecutionClient::new(auth.wrap(channel)))
 }
 
 /// Resumes that report nothing before the stream is treated as broken.
@@ -1167,7 +1213,9 @@ impl REClient {
         bystream_compressor: Option<Compressor>,
         pool: ChannelPool,
         max_decoding_msg_size: usize,
-        interceptor: InjectHeadersInterceptor,
+        cas_auth: ServerAuthentication,
+        engine_auth: ServerAuthentication,
+        action_cache_auth: ServerAuthentication,
         cas_address: String,
         engine_address: String,
         action_cache_address: String,
@@ -1185,7 +1233,9 @@ impl REClient {
             }),
             bystream_compressor,
             max_decoding_msg_size,
-            interceptor,
+            cas_auth,
+            engine_auth,
+            action_cache_auth,
             cas_address,
             engine_address,
             action_cache_address,
@@ -1277,7 +1327,7 @@ impl REClient {
             .unwrap_or_default();
 
         let pool = self.pool.dupe();
-        let interceptor = self.interceptor.dupe();
+        let auth = self.engine_auth.dupe();
         let engine_address = self.engine_address.clone();
         let use_fbcode_metadata = self.runtime_opts.use_fbcode_metadata;
         let request = GExecuteRequest {
@@ -1290,13 +1340,13 @@ impl REClient {
         let owned_metadata = metadata.clone();
         let open = move |resume: Option<String>| {
             let pool = pool.dupe();
-            let interceptor = interceptor.dupe();
+            let auth = auth.dupe();
             let engine_address = engine_address.clone();
             let metadata = owned_metadata.clone();
             let request = request.clone();
 
             async move {
-                let mut client = execution_client_for(&pool, &engine_address, &interceptor).await?;
+                let mut client = execution_client_for(&pool, &engine_address, &auth).await?;
 
                 let stream = match resume {
                     Some(name) => client
@@ -1601,28 +1651,20 @@ impl REClient {
     async fn cas_client(&self) -> anyhow::Result<ContentAddressableStorageClient<GrpcService>> {
         let channel = self.pool.get(&self.cas_address).await?;
         Ok(
-            ContentAddressableStorageClient::new(InterceptedService::new(
-                channel,
-                self.interceptor.dupe(),
-            ))
-            .max_decoding_message_size(self.max_decoding_msg_size),
+            ContentAddressableStorageClient::new(self.cas_auth.wrap(channel))
+                .max_decoding_message_size(self.max_decoding_msg_size),
         )
     }
 
     async fn bytestream_client(&self) -> anyhow::Result<ByteStreamClient<GrpcService>> {
         let channel = self.pool.get(&self.cas_address).await?;
-        Ok(
-            ByteStreamClient::new(InterceptedService::new(channel, self.interceptor.dupe()))
-                .max_decoding_message_size(self.max_decoding_msg_size),
-        )
+        Ok(ByteStreamClient::new(self.cas_auth.wrap(channel))
+            .max_decoding_message_size(self.max_decoding_msg_size))
     }
 
     async fn action_cache_client(&self) -> anyhow::Result<ActionCacheClient<GrpcService>> {
         let channel = self.pool.get(&self.action_cache_address).await?;
-        Ok(ActionCacheClient::new(InterceptedService::new(
-            channel,
-            self.interceptor.dupe(),
-        )))
+        Ok(ActionCacheClient::new(self.action_cache_auth.wrap(channel)))
     }
 
     pub fn get_metrics_client(&self) -> &Self {

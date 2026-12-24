@@ -121,6 +121,8 @@ pub(crate) struct FakeServer {
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
     keeps_its_capabilities_to_itself: bool,
+    /// The value of the `authorization` header that requests must have, if any.
+    authorization: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeServer {
@@ -157,6 +159,7 @@ impl FakeServer {
             functions: functions.to_vec(),
             capabilities,
             keeps_its_capabilities_to_itself: false,
+            authorization: Arc::default(),
         }
     }
 
@@ -182,6 +185,25 @@ impl FakeServer {
     pub(crate) fn keeping_its_capabilities_to_itself(mut self) -> Self {
         self.keeps_its_capabilities_to_itself = true;
         self
+    }
+
+    /// From now on, only takes requests with this `authorization` header.
+    pub(crate) fn require_authorization(&self, value: &str) {
+        *self.authorization.lock().unwrap() = Some(value.to_owned());
+    }
+
+    fn authorize(&self, request: Request<()>) -> Result<Request<()>, tonic::Status> {
+        let required = self.authorization.lock().unwrap();
+        let mut given = request.metadata().get_all("authorization").iter();
+        let accepted = match required.as_deref() {
+            None => true,
+            Some(value) => given.next().is_some_and(|v| v == value) && given.next().is_none(),
+        };
+        if accepted {
+            Ok(request)
+        } else {
+            Err(tonic::Status::unauthenticated("Not the right token"))
+        }
     }
 
     /// The server as one that executes and says nothing of a cache.
@@ -263,8 +285,11 @@ impl FakeServer {
     pub(crate) async fn serve(&self) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("grpc://{}", listener.local_addr().unwrap());
+        let server = self.clone();
+        let authorize = tonic::service::InterceptorLayer::new(move |r| server.authorize(r));
         tokio::spawn(
             Server::builder()
+                .layer(authorize)
                 .add_service(CapabilitiesServer::new(self.clone()))
                 .add_service(ContentAddressableStorageServer::new(self.clone()))
                 .add_service(ActionCacheServer::new(self.clone()))

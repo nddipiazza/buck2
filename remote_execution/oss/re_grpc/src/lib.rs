@@ -9,6 +9,7 @@
  */
 
 mod client;
+mod credentials;
 mod digest;
 mod error;
 mod grpc;

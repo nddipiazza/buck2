@@ -603,3 +603,187 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
     );
     Ok(())
 }
+
+/// The tests of credential helpers, which are shell scripts here.
+#[cfg(unix)]
+mod credential_helpers {
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use buck2_re_configuration::HttpHeader;
+
+    use super::*;
+
+    /// Makes an executable script. Another process writes it: a test that starts a process at
+    /// the time that this one has the file open for writing would make it fail to run.
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("helper");
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod +x "$0""#,
+            ])
+            .args([path.as_os_str(), body.as_ref()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    /// A helper that gives what is in the file `token`, and adds its input to `requests`.
+    struct Helper {
+        dir: tempfile::TempDir,
+    }
+
+    impl Helper {
+        fn new(token: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().display();
+            script(
+                dir.path(),
+                &format!(
+                    r#"[ "$1" = get ] || exit 1
+echo "$(cat)" >> "{path}/requests"
+printf '{{"headers": {{"Authorization": ["%s"]}}}}' "$(cat "{path}/token")""#
+                ),
+            );
+            let helper = Self { dir };
+            helper.set_token(token);
+            helper
+        }
+
+        fn set_token(&self, token: &str) {
+            std::fs::write(self.dir.path().join("token"), token).unwrap();
+        }
+
+        fn requests(&self) -> Vec<String> {
+            let requests = std::fs::read_to_string(self.dir.path().join("requests"));
+            requests
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    async fn connect_with(address: &str, helper: &Path) -> anyhow::Result<REClient> {
+        let opts = Buck2OssReConfiguration {
+            credential_helper: vec![helper.display().to_string()],
+            credential_helper_timeout_secs: Some(5),
+            http_headers: vec![HttpHeader {
+                key: "authorization".to_owned(),
+                value: "configured".to_owned(),
+            }],
+            ..options(address, address, address)
+        };
+        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([DigestFunction::Sha256]))
+            .await
+    }
+
+    async fn is_missing(client: &REClient, data: &[u8]) -> anyhow::Result<bool> {
+        let digest = digest_of(DigestFunction::Sha256, data);
+        Ok(!missing(client, &[&digest]).await?.is_empty())
+    }
+
+    #[tokio::test]
+    async fn test_requests_share_the_credentials_of_a_service() -> anyhow::Result<()> {
+        let server = FakeServer::new(&[DigestFunction::Sha256]);
+        server.require_authorization("first");
+        let address = server.serve().await;
+        let helper = Helper::new("first");
+        let client = connect_with(&address, &helper.dir.path().join("helper")).await?;
+
+        let blobs: Vec<Vec<u8>> = (0..20u8).map(|i| vec![i]).collect();
+        let results = blobs.iter().map(|blob| is_missing(&client, blob));
+        assert_eq!(futures::future::try_join_all(results).await?, [true; 20]);
+
+        let origin = address.replace("grpc://", "https://");
+        let uri =
+            |service| format!(r#"{{"uri":"{origin}/build.bazel.remote.execution.v2.{service}"}}"#);
+        assert_eq!(
+            helper.requests(),
+            [uri("Capabilities"), uri("ContentAddressableStorage")]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_credentials_that_expire_are_replaced() -> anyhow::Result<()> {
+        let server = FakeServer::new(&[DigestFunction::Sha256]);
+        server.require_authorization("first");
+        let address = server.serve().await;
+        let helper = Helper::new("first");
+        let client = connect_with(&address, &helper.dir.path().join("helper")).await?;
+        let blob = vec![1; 2 * BATCH];
+        let digest = digest_of(DigestFunction::Sha256, &blob);
+        let action = digest_of(DigestFunction::Sha256, b"action");
+        upload(&client, &[(b"action", &action), (&blob, &digest)]).await?;
+        let execute = async || {
+            let request = ExecuteRequest {
+                action_digest: action.clone(),
+                ..Default::default()
+            };
+            let metadata = RemoteExecutionMetadata::default();
+            let events = client.execute_with_progress(&metadata, request).await?;
+            events.try_collect::<Vec<_>>().await
+        };
+        execute().await?;
+
+        helper.set_token("second");
+        server.require_authorization("second");
+
+        assert!(is_missing(&client, b"other").await?);
+        assert_eq!(download(&client, &[&digest]).await?, [blob]);
+        execute().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_credentials_that_never_worked_are_an_error() -> anyhow::Result<()> {
+        let server = FakeServer::new(&[DigestFunction::Sha256]);
+        server.require_authorization("first");
+        let address = server.serve().await;
+        let helper = Helper::new("wrong");
+        let error = connect_with(&address, &helper.dir.path().join("helper")).await;
+        let error = format!("{:#}", error.err().unwrap());
+        assert!(error.contains("Not the right token"), "{error}");
+        assert_eq!(helper.requests().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_errors_say_what_is_wrong_with_the_helper() -> anyhow::Result<()> {
+        let address = FakeServer::new(&[DigestFunction::Sha256]).serve().await;
+        let dir = tempfile::tempdir()?;
+        for (body, expected) in [
+            ("echo 'log in first' >&2; exit 3", "log in first"),
+            ("exec sleep 60", "did not finish in 5s"),
+            ("echo hello", "not a valid response"),
+        ] {
+            let helper = script(dir.path(), body);
+            let error = connect_with(&address, &helper).await.err().unwrap();
+            let error = format!("{error:#}");
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains(&helper.display().to_string()), "{error}");
+        }
+        let error = connect_with(&address, Path::new("/no/such/helper")).await;
+        let error = format!("{:#}", error.err().unwrap());
+        assert!(error.contains("Could not start it"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_a_helper_does_not_have_to_read_its_input() -> anyhow::Result<()> {
+        let server = FakeServer::new(&[DigestFunction::Sha256]);
+        server.require_authorization("fixed");
+        let address = server.serve().await;
+        let dir = tempfile::tempdir()?;
+        let helper = script(
+            dir.path(),
+            r#"echo '{"headers": {"authorization": ["fixed"]}}'"#,
+        );
+        connect_with(&address, &helper).await?;
+        Ok(())
+    }
+}
