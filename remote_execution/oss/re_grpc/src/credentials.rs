@@ -9,8 +9,7 @@
  */
 
 //! Credentials from an external program that speaks the
-//! [credential helper protocol](https://github.com/EngFlow/credential-helper-spec), as Bazel's
-//! `--credential_helper` does.
+//! [credential helper protocol](https://github.com/EngFlow/credential-helper-spec).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -356,8 +355,8 @@ struct ServerHelper {
 }
 
 impl ServerHelper {
-    /// The URI that a helper is given for a request: like gRPC for Java, and with that Bazel, the
-    /// service without the method, and `https` with or without TLS.
+    /// The URI that a helper is given for a request. Existing helpers expect it in this form:
+    /// the service without the method, and `https` with or without TLS.
     fn uri_of<B>(&self, request: &http::Request<B>) -> String {
         let path = request.uri().path();
         let service = path.rsplit_once('/').map_or(path, |(service, _)| service);

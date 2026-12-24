@@ -496,9 +496,8 @@ pub struct Buck2OssReConfiguration {
     /// This can contain environment variables using shell interpolation syntax (i.e. $VAR). They
     /// will be substituted before using the value.
     pub http_headers: Vec<HttpHeader>,
-    /// Programs that give the credentials for requests to RE, as in Bazel's `--credential_helper`.
-    /// This is a comma-separated list of `path` or `scope=path`, where the scope is a domain name
-    /// with an optional leading `*.`.
+    /// Programs that give the credentials for requests to RE. This is a comma-separated list of
+    /// `path` or `scope=path`, where the scope is a domain name with an optional leading `*.`.
     ///
     /// Paths can contain environment variables using shell interpolation syntax (i.e. $VAR). They
     /// will be substituted before using the value.
